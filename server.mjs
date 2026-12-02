@@ -588,6 +588,7 @@ export async function createApp({
   }
   if (discovery !== false) {
     discoveryService = createLanDiscovery({ port: boundPort, version,
+      getKnownAddresses: () => trustedService?.state.devices.map(device => new URL(device.address).hostname) || [],
       ...(trustedService ? { name: trustedService.identity.name, secure: { port: trustedService.securePort, fingerprint: trustedService.identity.fingerprint } } : {}), ...discovery });
     await discoveryService.ready;
   }

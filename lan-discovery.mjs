@@ -28,7 +28,7 @@ function broadcastAddress({ address, netmask }) {
   return broadcast;
 }
 
-async function sendBroadcast(socketFactory, data, address, destination, port) {
+async function sendFrom(socketFactory, data, address, destination, port, broadcast = false) {
   const sender = socketFactory();
   // Bind the source so a VPN/default route cannot select a different adapter.
   try {
@@ -36,7 +36,7 @@ async function sendBroadcast(socketFactory, data, address, destination, port) {
       sender.once('error', reject);
       sender.bind(0, address, resolve);
     });
-    sender.setBroadcast(true);
+    if (broadcast) sender.setBroadcast(true);
     sender.setTTL(1);
     await new Promise((resolve, reject) => sender.send(data, port, destination, error => error ? reject(error) : resolve()));
   } finally { try { sender.close(); } catch {} }
@@ -51,13 +51,20 @@ export function discoveryName() {
 // Discovery messages are untrusted hints. They contain no PIN, auth token or files.
 // A discovered endpoint is checked over HTTP and still requires the receiver's PIN.
 export function createLanDiscovery({ port, version, name = discoveryName(), id = randomUUID(), secure,
-  getInterfaces = discoveryInterfaces, socketFactory = () => dgram.createSocket({ type: 'udp4', reuseAddr: true }),
+  getKnownAddresses = () => [], getInterfaces = discoveryInterfaces, socketFactory = () => dgram.createSocket({ type: 'udp4', reuseAddr: true }),
   now = Date.now, intervalMs = 5000, staleMs = 20000, udpPort = DISCOVERY_PORT,
 } = {}) {
   let socket, timer, closed = false, status = 'starting', errorCode = null, busy = false;
   let interfaces = [], lastRefresh = -Infinity, lastAnnounce = -Infinity, lastRetry = -Infinity;
   let memberships = new Set(), pendingRefresh = null;
-  const peers = new Map();
+  const peers = new Map(), lastReply = new Map();
+  function adapterFor(target) {
+    if (!privateIPv4(target)) return;
+    const parts = target.split('.').map(Number);
+    return interfaces.find(adapter => broadcastAddress(adapter) && adapter.address !== target &&
+      adapter.netmask.split('.').every((mask, i) => (parts[i] & mask) === (Number(adapter.address.split('.')[i]) & mask)));
+  }
+  const packet = type => Buffer.from(JSON.stringify({ protocol, type, id, port, name, version, secure }));
   let rateStart = now(), incoming = 0;
   function prune() {
     const time = now();
@@ -89,6 +96,14 @@ export function createLanDiscovery({ port, version, name = discoveryName(), id =
     if (!peer.origins.has(origin) && peer.origins.size >= 8) return;
     peer.name = message.name; peer.version = message.version; peer.origins.set(origin, now());
     if (message.secure && Number.isInteger(message.secure.port) && message.secure.port > 0 && message.secure.port <= 65535 && /^[a-f0-9]{64}$/.test(message.secure.fingerprint || '')) peer.secure = { port: message.secure.port, fingerprint: message.secure.fingerprint };
+    if (message.type === 'probe') {
+      const adapter = adapterFor(remote.address);
+      for (const [address, time] of lastReply) if (now() - time >= 2000) lastReply.delete(address);
+      if (adapter && !lastReply.has(remote.address) && lastReply.size < 128) {
+        lastReply.set(remote.address, now());
+        void sendFrom(socketFactory, packet('announce'), adapter.address, remote.address, udpPort).catch(() => {});
+      }
+    }
     if (message.type === 'probe' && now() - lastAnnounce >= 1000 && !pendingRefresh) {
       pendingRefresh = setTimeout(() => { pendingRefresh = null; void announce('announce'); }, randomInt(20, 150));
       pendingRefresh.unref?.();
@@ -116,7 +131,7 @@ export function createLanDiscovery({ port, version, name = discoveryName(), id =
     try {
       updateMemberships(rejoin);
       let sent = 0;
-      const data = Buffer.from(JSON.stringify({ protocol, type, id, port, name, version, secure }));
+      const data = packet(type);
       for (const address of memberships) {
         if (closed || socket !== listener) break;
         try {
@@ -131,10 +146,20 @@ export function createLanDiscovery({ port, version, name = discoveryName(), id =
         const destination = broadcastAddress(adapter);
         if (!destination) continue;
         try {
-          await sendBroadcast(socketFactory, data, adapter.address, destination, udpPort);
+          await sendFrom(socketFactory, data, adapter.address, destination, udpPort, true);
           lastAnnounce = now();
           sent++;
         } catch (error) { errorCode = error.code || 'UDP_ERROR'; status = 'unavailable'; }
+      }
+      if (type !== 'bye') {
+        const known = new Set(getKnownAddresses());
+        for (const target of known) {
+          if (closed || socket !== listener) break;
+          const adapter = adapterFor(target);
+          if (!adapter) continue;
+          try { await sendFrom(socketFactory, packet('probe'), adapter.address, target, udpPort); sent++; }
+          catch { /* An offline saved device must not interrupt discovery. */ }
+        }
       }
       if (sent && socket === listener) { status = 'listening'; errorCode = null; }
     } catch (error) { errorCode = error.code || 'UDP_ERROR'; status = 'unavailable'; }

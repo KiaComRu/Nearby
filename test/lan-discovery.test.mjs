@@ -57,7 +57,7 @@ test('two PCs discover each other over local broadcast when multicast packets do
     const socket = bus.createSocket();
     const send = socket.send;
     socket.send = (data, port, destination, done) => {
-      if (destination !== '239.255.53.17') broadcasts.push([socket.addressValue, destination]);
+      if (destination.endsWith('.255')) broadcasts.push([socket.addressValue, destination]);
       send(data, port, destination, done);
     };
     return socket;
@@ -80,8 +80,26 @@ test('two PCs discover each other over local broadcast when multicast packets do
       ['192.168.31.70', '192.168.31.255'],
       ['192.168.31.69', '192.168.31.255'],
     ]);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(bus.sockets.size, 2, 'only the two listeners stay open');
   } finally { await first.close(); await second.close(); }
+});
+
+test('saved IP discovers the current port in both directions with group traffic blocked', async () => {
+  const bus = discoveryBus({ unicastOnly: true });
+  const options = address => ({
+    version: '0.6.12', intervalMs: 60000, socketFactory: () => bus.createSocket(),
+    getInterfaces: () => [{ address, netmask: '255.255.255.0' }],
+  });
+  const remote = createLanDiscovery({ ...options('192.168.1.127'), port: 50001 });
+  await remote.ready;
+  const local = createLanDiscovery({ ...options('192.168.1.164'), port: 50002, getKnownAddresses: () => ['192.168.1.127'] });
+  try {
+    await local.ready;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(local.state.devices.map(d => d.origins), [['http://192.168.1.127:50001']]);
+    assert.deepEqual(remote.state.devices.map(d => d.origins), [['http://192.168.1.164:50002']]);
+  } finally { await local.close(); await remote.close(); }
 });
 
 test('discovery caps untrusted device lists and refresh broadcasts', async () => {
